@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi.testclient import TestClient
 import pytest
 
@@ -207,3 +210,46 @@ def test_project_creation_rejects_invalid_bootstrap_enabled(client: TestClient) 
     )
 
     assert response.status_code == 422
+
+
+def test_concurrent_requests_do_not_contend_for_the_sqlite_lock(client: TestClient, monkeypatch) -> None:
+    # Regression test for #35: concurrent heartbeats and project reads each
+    # take SQLite's write lock (lease expiry runs an UPDATE), and a heartbeat
+    # that lost that race long enough failed with "database is locked" -> 500.
+    # A zero busy timeout turns any in-process lock contention into an
+    # immediate failure, so this only passes if requests are serialized.
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{**kwargs, "timeout": 0}))
+
+    project_id = _create_project(client)
+    intent_ids = []
+    for index in range(8):
+        response = client.post(
+            f"/projects/{project_id}/intents",
+            json={"from": ["origin"], "description": f"work {index}", "creator": "reasoner", "worker": None},
+        )
+        assert response.status_code == 201
+        intent_ids.append(response.json()["id"])
+
+    def hammer(index: int) -> list[str]:
+        failures = []
+        for _ in range(15):
+            try:
+                if index % 2 == 0:
+                    response = client.post(
+                        f"/projects/{project_id}/intents/{intent_ids[index // 2]}/heartbeat",
+                        json={"worker": f"explorer-{index}"},
+                    )
+                else:
+                    response = client.get(f"/projects/{project_id}")
+            except sqlite3.OperationalError as exc:
+                failures.append(str(exc))
+                continue
+            if response.status_code != 200:
+                failures.append(f"{response.status_code}: {response.text}")
+        return failures
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        failures = [failure for result in pool.map(hammer, range(16)) for failure in result]
+
+    assert failures == []
