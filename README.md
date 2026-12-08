@@ -194,6 +194,10 @@ uv run --project cairn cairn dispatch --config dispatch.yaml
 
 Local mode is selected by `runtime.execution: local` (see `dispatch.local.example.yaml`). On startup the dispatcher checks each configured worker CLI is installed and runnable, and reminds you they must already be logged in. Each project gets an isolated working directory under `local.workspace_root` (default: the dispatcher's current directory). Run the dispatcher directly on the host — not inside Docker — since the agents run with your user's permissions and no sandbox.
 
+### Appearance
+
+Use the **Theme** selector in the dashboard or project header to choose **Light**, **Dark**, or **System**. Light is the default. System follows your operating system’s appearance, including changes while Cairn is open. Cairn remembers your choice in the current browser and applies it immediately, including to graphs and project snapshots.
+
 ### Tests
 
 Run the fast regression suite without Docker or live model endpoints:
