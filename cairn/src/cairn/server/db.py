@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Generator
@@ -8,6 +9,25 @@ from typing import Generator
 DEFAULT_DB = Path.home() / ".local" / "share" / "cairn" / "cairn.db"
 
 _db_path: Path | None = None
+
+# How long a connection waits for a lock held by *another process* (e.g. a
+# second server or a manual sqlite3 session) before raising "database is
+# locked". Python's implicit default is 5s.
+BUSY_TIMEOUT_SECONDS = 15.0
+
+# Serializes database access within this process (see issue #35).
+#
+# FastAPI runs each sync endpoint in a worker thread, and almost every request
+# writes (lease expiry runs an UPDATE even on GETs), so concurrent requests
+# contend for SQLite's single write lock. SQLite resolves that contention by
+# having waiters sleep and poll, which is unfair: under steady dispatcher
+# traffic a heartbeat could lose the race for its whole busy timeout and fail
+# with "database is locked", returning 500. A blocking mutex hands the lock
+# over as soon as it is released instead. Requests were already effectively
+# serialized by the write lock, so this does not reduce concurrency.
+# Reentrant so a nested get_conn() in the same thread behaves as before
+# instead of deadlocking.
+_conn_lock = threading.RLock()
 
 SCHEMA = """\
 CREATE TABLE IF NOT EXISTS settings (
@@ -106,15 +126,16 @@ def _ensure_project_columns(conn: sqlite3.Connection) -> None:
 @contextmanager
 def get_conn() -> Generator[sqlite3.Connection, None, None]:
     assert _db_path is not None
-    conn = sqlite3.connect(str(_db_path))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with _conn_lock:
+        conn = sqlite3.connect(str(_db_path), timeout=BUSY_TIMEOUT_SECONDS)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
