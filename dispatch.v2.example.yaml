@@ -1,0 +1,112 @@
+# Container execution example for CyberRadix (Cairn v2).
+#
+# Usage:
+#   cp dispatch.v2.example.yaml dispatch.yaml
+#
+# Outer-loop policy tuning and state inspection are available at:
+#   GET  /projects/<id>/state/dashboard
+#   GET  /projects/<id>/state/policy
+#   PUT  /projects/<id>/state/policy
+
+# Cairn server API endpoint.
+server: "http://cairn-server:8000"
+
+# Shared environment variables merged into every worker.
+common_env:
+  TSEC_SERVER_HOST: "<SERVER_HOST>:8000"
+  TSEC_AGENT_TOKEN: "xxx"
+
+runtime:
+  # Closed-loop CyberRadix dispatcher mode: "v2" | "hybrid" | "v1".
+  dispatch_mode: "v2"
+  # Observer extracts structured innovations and updates System State.
+  observer_enabled: true
+  controller:
+    # Conclusive coverage ratio (0.0-1.0) required to declare convergence.
+    coverage_threshold: 0.9
+    # Consecutive probes without innovation before stalling for new entities, hints, or policy updates.
+    stagnation_rounds: 5
+  # Scheduler tick interval in seconds.
+  interval: 3
+  # Global concurrency cap across all workers and all projects.
+  max_workers: 8
+  # Maximum number of projects that may be actively scheduled at the same time.
+  max_running_projects: 3
+  # Per-project worker cap. Prevents one project from monopolizing the whole dispatcher.
+  max_project_workers: 4
+  # Timeout for each enabled worker healthcheck.
+  healthcheck_timeout: 20
+  # "startup_and_task" checks at dispatcher startup and before every task.
+  # "startup_only" checks only at startup. "disabled" skips automatic worker checks.
+  worker_healthcheck: "startup_only"
+  # Prompt set loaded from cairn/src/cairn/dispatcher/prompts/.
+  prompt_group: "default"
+
+tasks:
+  bootstrap:
+    # Main execution timeout for the initial direct solve attempt (used in hybrid/v1 mode).
+    timeout: 300
+    # Time budget for conclude fallback after the main phase times out or returns unusable output.
+    conclude_timeout: 90
+  reason:
+    # Reason decides whether the goal is met and whether new intents should be proposed (hybrid/v1).
+    timeout: 300
+    # Hard cap on how many new intents one reason step may create.
+    max_intents: 2
+  explore:
+    # Main execution timeout for exploring a claimed intent (hybrid/v1).
+    timeout: 300
+    # Time budget for conclude fallback used to summarize confirmed findings from the same session.
+    conclude_timeout: 90
+  probe:
+    # Main execution timeout for a single Controller-dispatched probe.
+    timeout: 300
+    # Time budget for conclude fallback if the probe times out or returns unparseable output.
+    conclude_timeout: 60
+
+container:
+  # Base worker container. The dispatcher execs agent commands inside one container per project.
+  image: "ghcr.io/oritera/cairn-worker-container:latest"
+  network_mode: "host"
+  # "stop" keeps finished containers for inspection; "remove" is cleaner but loses post-run state.
+  completed_action: "stop"
+  # Add Linux capabilities only when a task truly needs them, such as packet crafting or network admin actions.
+  # cap_add:
+  #   - "NET_RAW"
+  #   - "NET_ADMIN"
+
+
+workers:
+  # Worker priority is ascending: lower numbers are preferred first.
+  # max_running is per-worker concurrency. Slower backends such as Pi usually benefit from lower values.
+  - name: "claudecode_deepseek-v4-pro"
+    type: "claudecode"
+    task_types: [bootstrap, reason, explore, probe]
+    max_running: 2
+    priority: 0
+    env:
+      ANTHROPIC_MODEL: "deepseek-v4-pro"
+      ANTHROPIC_BASE_URL: "https://api.deepseek.com/anthropic"
+      ANTHROPIC_AUTH_TOKEN: "sk-xxx"
+
+  # - name: "codex_qwen3.6-plus"
+  #   type: "codex"
+  #   task_types: [bootstrap, reason, explore, probe]
+  #   max_running: 2
+  #   priority: 0
+  #   env:
+  #     CODEX_MODEL: "qwen3.6-plus"
+  #     CODEX_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  #     OPENAI_API_KEY: "sk-xxx"
+
+  # - name: "pi_qwen3.6-plus"
+  #   type: "pi"
+  #   task_types: [bootstrap, reason, explore, probe]
+  #   max_running: 2
+  #   priority: 0
+  #   env:
+  #     PI_MODEL: "qwen3.6-plus"
+  #     PI_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  #     PI_API_KEY: "sk-xxx"
+  #     PI_PROVIDER_API: "openai-completions"
+  #     PI_MODEL_CONTEXT_WINDOW: "262144"

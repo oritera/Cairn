@@ -11,8 +11,11 @@ from pathlib import Path
 import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
-from cairn.dispatcher.models import ReasonCheckpoint, RunningTask
-from cairn.dispatcher.protocol.client import CairnClient
+from cairn.dispatcher.controller.convergence import assess, completion_report, policy_coverage_summary
+from cairn.dispatcher.controller.planner import ProbeCommand, ProbeKey, origin_entities, plan_probes
+from cairn.dispatcher.controller.techniques import coverage_seed
+from cairn.dispatcher.models import ControllerProjectState, ReasonCheckpoint, RunningTask
+from cairn.dispatcher.protocol.client import CairnClient, ProtocolError
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
@@ -21,6 +24,7 @@ from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.bootstrap import run_bootstrap_task
 from cairn.dispatcher.tasks.explore import run_explore_task
+from cairn.dispatcher.tasks.probe import run_probe_task
 from cairn.dispatcher.tasks.reason import run_reason_task
 from cairn.server.models import Intent, ProjectDetail, ProjectSummary
 
@@ -29,6 +33,7 @@ UNHEALTHY_RETRY_AFTER_SECONDS = 5
 REJECTED_RETRY_AFTER_SECONDS = 5
 BOOTSTRAP_INTENT_DESCRIPTION = "bootstrap"
 BOOTSTRAP_INTENT_CREATOR = "dispatcher.bootstrap"
+PROBE_INTENT_CREATOR = "dispatcher.controller"
 
 
 @dataclass(slots=True)
@@ -64,6 +69,8 @@ class DispatcherLoop:
         self.project_cursor = 0
         self._settings_checked = False
         self._startup_healthchecks_checked = False
+        self.controller_states: dict[str, ControllerProjectState] = {}
+        self._probe_cells_reconciled: set[str] = set()
 
     def close(self) -> None:
         if self.futures:
@@ -283,6 +290,10 @@ class DispatcherLoop:
                 project.project.status,
             )
             return False
+        if self.config.runtime.dispatch_mode != "v1":
+            controlled = self._try_dispatch_controlled(project)
+            if controlled is not None:
+                return controlled
         if self._is_initial_project(project):
             if project.project.reason is not None:
                 return False
@@ -303,6 +314,7 @@ class DispatcherLoop:
             and intent.worker is None
             and intent.id not in running_intent_ids
             and not self._is_bootstrap_intent(intent)
+            and intent.creator != PROBE_INTENT_CREATOR
         ]
         if running_intent_ids and not unclaimed_intents:
             self._log_changed(
@@ -544,6 +556,247 @@ class DispatcherLoop:
         LOG.info("dispatched explore project=%s intent=%s worker=%s", project.project.id, intent.id, worker.name)
         return True
 
+    def _try_dispatch_controlled(self, project: ProjectDetail) -> bool | None:
+        """Closed-loop dispatch: read System State, then probe, wait, or declare convergence.
+
+        Returns ``None`` when hybrid mode should hand the project to the reason/explore path.
+        """
+        project_id = project.project.id
+        hybrid = self.config.runtime.dispatch_mode == "hybrid"
+        in_flight = self._project_running_probes(project_id)
+        self._reconcile_probe_cells(project_id, in_flight)
+        dashboard = self.client.get_dashboard(project_id, observations=20)
+        state = dashboard.state
+        if not state.coverage and not in_flight and self._seed_from_origin(project):
+            dashboard = self.client.get_dashboard(project_id, observations=20)
+            state = dashboard.state
+        summary = dashboard.summary
+        policy = dashboard.policy
+        signature = (
+            summary.total,
+            summary.untested,
+            summary.error,
+            len(state.entities),
+            len(project.hints),
+            policy.updated_at,
+        )
+        if self._controller_stalled(project_id, signature):
+            return None if hybrid else False
+
+        global_slots = self.config.runtime.max_workers - len(self.futures)
+        project_slots = self.config.runtime.max_project_workers - self._project_running_task_count(project_id)
+        slots = min(global_slots, project_slots)
+        gaps = sorted(
+            (cell for cell in state.coverage if cell.status == "untested"),
+            key=lambda cell: -cell.priority,
+        )
+        hints = [hint.content for hint in project.hints]
+        for obs in dashboard.recent_observations:
+            if isinstance(obs.structured, dict):
+                raw_follow_ups = obs.structured.get("follow_ups")
+                if isinstance(raw_follow_ups, list):
+                    hints.extend(item for item in raw_follow_ups if isinstance(item, str) and item.strip())
+        commands = plan_probes(gaps, state.entities, policy.policy, hints, in_flight, slots)
+        scoped_summary = policy_coverage_summary(state, policy.policy) if state.coverage else summary
+        urgent_plannable = sum(1 for c in commands if c.technique.startswith("exploit/"))
+        threshold = policy.policy.coverage_threshold or self.config.runtime.controller.coverage_threshold
+        assessment = assess(
+            scoped_summary,
+            threshold=threshold,
+            plannable=len(commands),
+            in_flight=len(in_flight),
+            urgent_plannable=urgent_plannable,
+        )
+        scope = f"project:{project_id}:controller"
+        self._log_changed(scope, logging.INFO, "controller project=%s decision=%s reason=%s",
+                          project_id, assessment.decision, assessment.reason)
+        if assessment.decision == "probe":
+            to_dispatch = (
+                [c for c in commands if c.technique.startswith("exploit/")]
+                if scoped_summary.explored_ratio >= threshold and urgent_plannable
+                else commands
+            )
+            dispatched_any = False
+            for command in to_dispatch:
+                if len(self.futures) >= self.config.runtime.max_workers:
+                    break
+                if self._project_running_task_count(project_id) >= self.config.runtime.max_project_workers:
+                    break
+                if not self._dispatch_probe(project, command):
+                    break
+                dispatched_any = True
+            return dispatched_any
+        if assessment.decision == "wait":
+            return False
+        if hybrid:
+            return None
+        if assessment.decision == "converged":
+            description, sources = completion_report(state, scoped_summary, assessment.reason)
+            response = self.client.complete(project_id, sources, description, PROBE_INTENT_CREATOR)
+            if not response.ok:
+                LOG.warning("controller complete failed project=%s status=%s body=%s",
+                            project_id, response.status_code, response.text)
+            else:
+                LOG.info("controller completed project=%s reason=%s", project_id, assessment.reason)
+            return False
+        if assessment.decision == "stalled":
+            self._log_changed(
+                f"{scope}:stalled",
+                logging.WARNING,
+                "controller stalled without convergence project=%s reason=%s",
+                project_id,
+                assessment.reason,
+            )
+            return False
+        self._log_changed(f"{scope}:empty", logging.WARNING,
+                          "controller has no entities to probe project=%s; add one with "
+                          "POST /projects/%s/state/entities", project_id, project_id)
+        return False
+
+    def _dispatch_probe(self, project: ProjectDetail, command: ProbeCommand) -> bool:
+        project_id = project.project.id
+        selection = self._select_worker(project_id, "probe")
+        worker = selection.worker
+        if worker is None:
+            self._log_changed(
+                f"project:{project_id}:worker:probe",
+                logging.INFO,
+                "no worker available for probe project=%s blocked_busy=%s blocked_unhealthy=%s blocked_rejected=%s",
+                project_id,
+                selection.blocked_busy,
+                selection.blocked_unhealthy,
+                selection.blocked_rejected,
+            )
+            return False
+        self._clear_log_state(f"project:{project_id}:worker:probe")
+        intent_id = self._probe_intent_id(project, command)
+        if intent_id is None:
+            return False
+        claim = self.client.heartbeat(project_id, intent_id, worker.name)
+        if not claim.ok:
+            LOG.warning("probe claim failed project=%s intent=%s worker=%s status=%s",
+                        project_id, intent_id, worker.name, claim.status_code)
+            return False
+        target_id, technique, identity_id = command.key
+        try:
+            self.client.update_coverage(
+                project_id,
+                target_id,
+                technique,
+                "testing",
+                identity_id=identity_id,
+                worker_name=worker.name,
+            )
+        except ProtocolError as exc:
+            LOG.warning("probe cell update failed project=%s target=%s technique=%s identity=%s error=%s",
+                        project_id, target_id, technique, identity_id, exc)
+            self._best_effort_release(project_id, intent_id, worker.name)
+            return False
+        try:
+            future = self.executor.submit(
+                run_probe_task,
+                self.config,
+                self.client,
+                self.container_manager,
+                project_id,
+                command,
+                intent_id,
+                worker,
+                cancellation := TaskCancellation(),
+            )
+        except RuntimeError:
+            LOG.exception("failed to submit probe project=%s intent=%s worker=%s", project_id, intent_id, worker.name)
+            self._best_effort_release(project_id, intent_id, worker.name)
+            self.client.update_coverage(project_id, target_id, technique, "untested", identity_id=identity_id)
+            return False
+        self.futures[future] = RunningTask(
+            project_id, "probe", worker.name, cancellation, intent_id=intent_id, probe=command.key
+        )
+        self.runtime_project_ids.add(project_id)
+        self._clear_project_log_state(project_id)
+        LOG.info("dispatched probe project=%s intent=%s worker=%s target=%s technique=%s identity=%s priority=%.3f",
+                 project_id, intent_id, worker.name, target_id, technique, identity_id, command.priority)
+        return True
+
+    def _probe_intent_id(self, project: ProjectDetail, command: ProbeCommand) -> str | None:
+        """Reuse the open intent of an earlier retryable attempt, else open a new one."""
+        for intent in project.intents:
+            if (
+                intent.creator == PROBE_INTENT_CREATOR
+                and intent.to is None
+                and intent.worker is None
+                and intent.description == command.intent_description
+            ):
+                return intent.id
+        sources = [command.target.source_fact_id or "origin"]
+        created = self.client.create_intent(
+            project.project.id, sources, command.intent_description, PROBE_INTENT_CREATOR
+        )
+        if not created.ok or not isinstance(created.data, dict):
+            LOG.warning("probe intent create failed project=%s status=%s body=%s",
+                        project.project.id, created.status_code, created.text)
+            return None
+        return str(created.data["id"])
+
+    def _project_running_probes(self, project_id: str) -> set[ProbeKey]:
+        return {
+            task.probe
+            for task in self.futures.values()
+            if task.project_id == project_id and task.probe is not None
+        }
+
+    def _reconcile_probe_cells(self, project_id: str, in_flight: set[ProbeKey]) -> None:
+        """Return cells a previous dispatcher run left in testing to the untested pool, once."""
+        if project_id in self._probe_cells_reconciled:
+            return
+        state = self.client.get_system_state(project_id)
+        for cell in state.coverage:
+            key = (cell.target_entity_id, cell.technique, cell.identity_id)
+            if cell.status in ("queued", "testing") and key not in in_flight:
+                self.client.update_coverage(project_id, key[0], key[1], "untested", identity_id=key[2])
+                LOG.info("controller reset orphaned probe cell project=%s target=%s technique=%s identity=%s",
+                         project_id, key[0], key[1], key[2])
+        self._probe_cells_reconciled.add(project_id)
+
+    def _seed_from_origin(self, project: ProjectDetail) -> bool:
+        origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
+        seeded = False
+        for entity_type, name in origin_entities(origin):
+            entity, created = self.client.upsert_entity(
+                project.project.id, entity_type, name, {}, source_fact_id="origin"
+            )
+            cells = coverage_seed(entity.id, entity.entity_type, entity.confidence)
+            if cells:
+                self.client.seed_coverage(project.project.id, cells)
+                seeded = True
+            if created:
+                LOG.info("controller seeded entity from origin project=%s entity=%s %s",
+                         project.project.id, entity_type, name)
+        return seeded
+
+    def _controller_stalled(self, project_id: str, signature: tuple[object, ...]) -> bool:
+        state = self.controller_states.setdefault(project_id, ControllerProjectState())
+        if state.failed_streak < self.config.runtime.controller.stagnation_rounds:
+            return False
+        if state.stalled_at is None:
+            state.stalled_at = signature
+            LOG.warning("controller stalled project=%s after %s probes without innovation; "
+                        "waiting for new entities, hints or a policy change",
+                        project_id, state.failed_streak)
+            return True
+        if state.stalled_at == signature:
+            return True
+        LOG.info("controller resuming project=%s because state changed", project_id)
+        self.controller_states[project_id] = ControllerProjectState()
+        return False
+
+    def _record_probe_outcome(self, project_id: str, outcome: str) -> None:
+        state = self.controller_states.setdefault(project_id, ControllerProjectState())
+        if outcome == "success":
+            state.failed_streak = 0
+        elif outcome != "cancelled":
+            state.failed_streak += 1
+
     def _select_worker(self, project_id: str, task_type: str) -> WorkerSelection:
         now = time.time()
         candidates: list[WorkerConfig] = []
@@ -762,6 +1015,8 @@ class DispatcherLoop:
                     )
                 else:
                     self.worker_rejected_until.pop(rejection_key, None)
+                if task.task_type == "probe":
+                    self._record_probe_outcome(task.project_id, outcome)
                 if outcome == "success" and task.task_type == "reason":
                     assert task.fact_count is not None
                     assert task.hint_count is not None

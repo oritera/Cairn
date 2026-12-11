@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Generator
 
+from cairn.server.state_db import ensure_state_schema
+
 DEFAULT_DB = Path.home() / ".local" / "share" / "cairn" / "cairn.db"
 
 _db_path: Path | None = None
@@ -91,6 +93,7 @@ def configure(path: Path) -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
         _ensure_project_columns(conn)
+        ensure_state_schema(conn)
 
 
 def _ensure_project_columns(conn: sqlite3.Connection) -> None:

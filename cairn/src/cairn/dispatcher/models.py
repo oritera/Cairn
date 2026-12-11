@@ -15,6 +15,16 @@ class RunningTask:
     fact_count: int | None = None
     hint_count: int | None = None
     open_intent_count: int | None = None
+    probe: tuple[str, str, str] | None = None
+
+
+@dataclass(slots=True)
+class ControllerProjectState:
+    """Per-project Controller memory: consecutive probes without innovation, and the state
+    signature recorded when the project stalled."""
+
+    failed_streak: int = 0
+    stalled_at: tuple[object, ...] | None = None
 
 
 @dataclass(slots=True)

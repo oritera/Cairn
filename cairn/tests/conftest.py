@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Iterator
+
+from fastapi.testclient import TestClient
+import pytest
 
 from cairn.dispatcher.config import DispatchConfig
-from cairn.dispatcher.protocol.client import ApiResult
+from cairn.dispatcher.protocol.client import ApiResult, CairnClient
+from cairn.server import db
+from cairn.server.app import app
 from cairn.dispatcher.workers.base import DriverResult
 from cairn.dispatcher.workers.health import HealthResult
 from cairn.server.models import Fact, Hint, Intent, ProjectDetail, ProjectMeta
@@ -175,3 +181,39 @@ class FakeDriver:
 
     def extract_response_text(self, stdout: str, _stderr: str) -> str:
         return stdout
+
+
+class _TestClientSession:
+    """Adapts TestClient to the requests.Session calls CairnClient makes; TestClient rejects timeout."""
+
+    def __init__(self, http: TestClient):
+        self._http = http
+
+    def get(self, url: str, **kwargs):
+        kwargs.pop("timeout", None)
+        return self._http.get(url, **kwargs)
+
+    def request(self, method: str, url: str, **kwargs):
+        kwargs.pop("timeout", None)
+        return self._http.request(method, url, **kwargs)
+
+
+@dataclass(slots=True)
+class LiveServer:
+    http: TestClient
+    client: CairnClient
+    project_id: str
+
+
+@pytest.fixture
+def live_server(tmp_path, monkeypatch) -> Iterator[LiveServer]:
+    """A real CairnClient talking to an in-process server with one fresh project."""
+    monkeypatch.setattr(db, "_db_path", None)
+    db.configure(tmp_path / "cairn.db")
+    with TestClient(app) as http:
+        client = CairnClient("http://testserver")
+        session = _TestClientSession(http)
+        monkeypatch.setattr(client, "_session", lambda: session)
+        response = http.post("/projects", json={"title": "t", "origin": "10.0.0.5", "goal": "g"})
+        response.raise_for_status()
+        yield LiveServer(http, client, response.json()["project"]["id"])

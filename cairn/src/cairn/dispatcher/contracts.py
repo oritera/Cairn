@@ -168,3 +168,22 @@ def validate_explore_payload(payload: dict[str, Any]) -> tuple[str, str | None]:
     if not isinstance(description, str) or not description.strip():
         raise ValueError("description is required")
     return "fact", description.strip()
+
+
+PROBE_STRUCTURED_KEYS = frozenset({"techniques_applied", "entities", "relations"})
+
+
+def validate_probe_payload(payload: dict[str, Any]) -> tuple[str, str | None]:
+    """Accept a wrapped probe result, or an unwrapped one carrying description plus findings."""
+    accepted, data = _unwrap_wrapped_payload(payload)
+    if accepted is False:
+        return "rejected", None
+    if accepted is None:
+        if "description" not in payload or not PROBE_STRUCTURED_KEYS & set(payload):
+            raise ValueError("accepted must be true or false")
+        data = payload
+    assert data is not None
+    description = data.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("description is required")
+    return "fact", description.strip()

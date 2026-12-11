@@ -22,6 +22,7 @@ from cairn.dispatcher.tasks.common import (
     preview,
     run_worker_process,
     task_healthcheck_enabled,
+    observer_text,
     write_conclude_result,
     write_conclude_result_with_fact_id,
 )
@@ -185,6 +186,7 @@ def run_bootstrap_task(
                 source="bootstrap",
                 phase_ms=execute_ms,
                 total_ms=int((time.perf_counter() - task_started) * 1000),
+                observe_text=observer_text(config, model_output),
             )
         if did_timeout(first):
             LOG.warning(
@@ -378,6 +380,7 @@ def _try_conclude_fallback(
         fact_description,
         source="bootstrap_conclude",
         phase_ms=conclude_ms,
+        observe_text=observer_text(config, model_output),
     )
 
 
@@ -410,6 +413,7 @@ def _write_bootstrap_complete_result(
     source: str,
     phase_ms: int,
     total_ms: int | None = None,
+    observe_text: str | None = None,
 ) -> str:
     conclude = write_conclude_result_with_fact_id(
         client,
@@ -420,6 +424,7 @@ def _write_bootstrap_complete_result(
         source=source,
         phase_ms=phase_ms,
         total_ms=total_ms,
+        observe_text=observe_text,
     )
     if conclude.status != "success":
         return "failed"

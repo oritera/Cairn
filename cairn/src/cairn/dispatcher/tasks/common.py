@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.observer.processor import ObservationResult, process_worker_output
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -152,6 +153,7 @@ def write_conclude_result(
     source: str,
     phase_ms: int,
     total_ms: int | None = None,
+    observe_text: str | None = None,
 ) -> str:
     return write_conclude_result_with_fact_id(
         client,
@@ -162,6 +164,7 @@ def write_conclude_result(
         source=source,
         phase_ms=phase_ms,
         total_ms=total_ms,
+        observe_text=observe_text,
     ).status
 
 
@@ -175,6 +178,7 @@ def write_conclude_result_with_fact_id(
     source: str,
     phase_ms: int,
     total_ms: int | None = None,
+    observe_text: str | None = None,
 ) -> ConcludeWriteResult:
     response = client.conclude(project_id, intent_id, worker_name, description)
     if response.ok:
@@ -204,6 +208,10 @@ def write_conclude_result_with_fact_id(
                 phase_ms,
                 total_ms,
             )
+        if observe_text is not None:
+            observe_best_effort(
+                client, project_id, worker_name, observe_text, intent_id=intent_id, fact_id=fact_id
+            )
         return ConcludeWriteResult(status="success", fact_id=fact_id)
     if response.status_code == 403:
         LOG.info(
@@ -223,6 +231,35 @@ def write_conclude_result_with_fact_id(
         )
     best_effort_release(client, project_id, intent_id, worker_name)
     return ConcludeWriteResult(status="failed", fact_id=None)
+
+
+def observer_text(config: DispatchConfig, model_output: str) -> str | None:
+    return model_output if config.runtime.observer_active else None
+
+
+def observe_best_effort(
+    client: CairnClient,
+    project_id: str,
+    worker_name: str,
+    raw_text: str,
+    *,
+    intent_id: str | None,
+    fact_id: str | None,
+) -> ObservationResult | None:
+    """Run the Observer as enrichment: the fact is already written, so a failure here only logs."""
+    try:
+        return process_worker_output(
+            client, project_id, worker_name, raw_text, intent_id=intent_id, fact_id=fact_id
+        )
+    except Exception:
+        LOG.exception(
+            "observer failed after conclude project=%s intent=%s worker=%s fact=%s",
+            project_id,
+            intent_id,
+            worker_name,
+            fact_id,
+        )
+        return None
 
 
 def best_effort_release(client: CairnClient, project_id: str, intent_id: str, worker_name: str) -> None:

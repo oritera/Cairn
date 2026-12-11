@@ -1,0 +1,84 @@
+# Local execution example for CyberRadix (Cairn v2) — workers run directly on the dispatcher
+# host and reuse the machine's already-configured claude / codex / pi CLIs. No API keys,
+# base URLs or models are configured here; each CLI uses its own host configuration and
+# credentials.
+#
+# Usage:
+#   cp dispatch.local.v2.example.yaml dispatch.yaml
+#   uv run --project cairn cairn serve                       # in one shell
+#   uv run --project cairn cairn dispatch --config dispatch.yaml
+#
+# Notes:
+# - Do NOT run the dispatcher via docker-compose in local mode: it must run on the host
+#   where the CLIs are installed, logged in, and on PATH. The server may still run anywhere.
+# - Local mode runs the agents with your user's permissions and no sandbox. Only use it in
+#   environments you are authorized to operate in.
+# - Outer-loop policy tuning and state inspection are available at:
+#     GET  /projects/<id>/state/dashboard
+#     GET  /projects/<id>/state/policy
+#     PUT  /projects/<id>/state/policy
+
+server: "http://127.0.0.1:8000"
+
+runtime:
+  execution: local              # run workers as host processes instead of per-project containers
+  worker_healthcheck: disabled  # no base_url to probe; startup instead checks the CLIs are on PATH
+  dispatch_mode: "v2"           # "v2" (closed-loop controller) | "hybrid" (v2 with v1 fallback)
+  observer_enabled: true        # always active in v2/hybrid; explicit for clarity
+  controller:
+    coverage_threshold: 0.9     # conclusive coverage ratio (0.0-1.0) required to declare convergence
+    stagnation_rounds: 5        # consecutive non-innovative probes before pausing for state/policy change
+  max_workers: 3                # all workers share this host — size to the machine
+  max_running_projects: 2
+  max_project_workers: 2
+  interval: 3
+  healthcheck_timeout: 15
+  prompt_group: "default"
+
+tasks:
+  bootstrap:
+    timeout: 120
+    conclude_timeout: 30
+  reason:
+    timeout: 45
+  explore:
+    timeout: 600
+    conclude_timeout: 120
+  probe:
+    timeout: 300                # main execution timeout for a single Controller-dispatched probe
+    conclude_timeout: 60        # conclude fallback timeout if probe times out or returns unparseable output
+
+# Optional. If omitted: workspace_root defaults to the dispatcher's current directory,
+# completed_action defaults to keep. Each project gets an isolated <workspace_root>/<project_id>/.
+local:
+  # workspace_root: "/data/cairn-runs"
+  completed_action: keep        # keep | remove
+
+# Extra environment variables for every local worker process. These are merged over the
+# dispatcher's own environment ({**os.environ, **common_env}), so use it for things the
+# CLIs need at runtime, e.g. an outbound proxy. (Alternatively just `export` them in the
+# shell that starts the dispatcher — local workers inherit that environment.)
+# common_env:
+#   https_proxy: "http://127.0.0.1:7897"
+#   http_proxy: "http://127.0.0.1:7897"
+#   all_proxy: "http://127.0.0.1:7897"
+
+# No API keys needed — the host CLIs are used as-is. Per-worker `env:` overrides common_env.
+workers:
+  - name: "local-claude"
+    type: "claudecode"
+    task_types: [bootstrap, reason, explore, probe]
+    max_running: 1
+    priority: 0
+
+  # - name: "local-codex"
+  #   type: "codex"
+  #   task_types: [explore, probe]
+  #   max_running: 1
+  #   priority: 1
+
+  # - name: "local-pi"
+  #   type: "pi"
+  #   task_types: [reason, probe]
+  #   max_running: 1
+  #   priority: 2

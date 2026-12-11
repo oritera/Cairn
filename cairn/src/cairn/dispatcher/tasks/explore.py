@@ -16,6 +16,7 @@ from cairn.dispatcher.tasks.common import (
     did_timeout,
     project_allows_conclude_fallback,
     preview,
+    observer_text,
     run_worker_process,
     task_healthcheck_enabled,
     write_conclude_result,
@@ -191,6 +192,7 @@ def run_explore_task(
                 source="explore_execute",
                 phase_ms=execute_ms,
                 total_ms=int((time.perf_counter() - task_started) * 1000),
+                observe_text=observer_text(config, model_output),
             )
         if did_timeout(first):
             LOG.warning(
@@ -381,6 +383,7 @@ def _try_conclude_fallback(
         description,
         source="explore_conclude",
         phase_ms=conclude_ms,
+        observe_text=observer_text(config, model_output),
     )
 
 

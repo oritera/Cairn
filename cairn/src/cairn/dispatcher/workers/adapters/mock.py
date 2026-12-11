@@ -112,6 +112,23 @@ if phase=="bootstrap_conclude":
         print(json.dumps({"accepted":True,"data":{"complete":{"description":"mock invalid payload"}}}, ensure_ascii=False))
     raise SystemExit(0)
 
+if phase=="probe":
+    target=prompt["target"]
+    if outcome=="rejected":
+        print(json.dumps({"accepted":False,"reason":"mock_rejected"}, ensure_ascii=False))
+        raise SystemExit(0)
+    result="vulnerable" if outcome=="vulnerable" else "not_vulnerable"
+    data={
+        "description":f"mock {prompt['technique']} on {target['name']}: {result}",
+        "techniques_applied":[{"target":target["id"],"technique":prompt["technique"],"result":result,"details":"mock"}],
+    }
+    if outcome=="discover":
+        child=("service",f"{target['name']}:{random.randint(1024,65535)}/tcp") if target["type"]=="host" else ("endpoint",f"http://{target['name']}/mock-{random.randint(0,10**6)}")
+        data["entities"]=[{"type":child[0],"name":child[1]}]
+        data["relations"]=[{"from":{"type":child[0],"name":child[1]},"to":{"type":target["type"],"name":target["name"]},"relation_type":"discovered_from"}]
+    print(json.dumps({"accepted":True,"data":data}, ensure_ascii=False))
+    raise SystemExit(0)
+
 if outcome=="fact":
     label = prompt.get("intent_id") or phase
     print(json.dumps({"accepted":True,"data":{"description":f"mock fact for {label}"}} , ensure_ascii=False))
