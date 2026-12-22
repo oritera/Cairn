@@ -928,6 +928,7 @@ codex exec resume "{session}" --dangerously-bypass-approvals-and-sandbox --model
 | `max_running` | 是 | 该 Worker 自身的并发上限 |
 | `priority` | 是 | 当前任务类型的候选 Worker 中，数字越小优先级越高 |
 | `env` | 是 | 该 Worker 的变量表；具体必需 key 由对应 driver 决定并在启动时校验 |
+| `args` | 否 | 追加到该 Worker 每次 `execute` / `conclude` 命令行、位于 prompt 之前的额外 CLI 参数列表，默认空；用于开启 Cairn 未建模的宿主 CLI 特性 |
 
 补充：
 

@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig, validate_prompt_resources
+from cairn.dispatcher.workers.adapters.claudecode import ClaudeCodeDriver
 from cairn.dispatcher.workers.adapters.codex import CodexDriver
 from cairn.dispatcher.workers.adapters.pi import PiDriver
 
@@ -133,3 +134,72 @@ def test_codex_driver_execute_argv_passes_model_endpoint_and_prompt() -> None:
     assert "gpt-test" in argv
     assert 'model_providers.cairn.base_url="http://api/v1"' in argv
     assert argv[-2:] == ["--", "prompt"]
+
+
+def _args_worker(worker_type: str, args: list[str] | None) -> WorkerConfig:
+    payload: dict = {
+        "name": worker_type,
+        "type": worker_type,
+        "task_types": ["explore"],
+        "max_running": 1,
+        "priority": 0,
+    }
+    if args is not None:
+        payload["args"] = args
+    return WorkerConfig.model_validate(payload)
+
+
+def test_worker_args_default_to_empty() -> None:
+    assert _args_worker("claudecode", None).args == []
+
+
+def test_worker_args_reject_empty_string() -> None:
+    with pytest.raises(ValidationError, match=r"args\[1\] must not be empty"):
+        _args_worker("claudecode", ["--verbose", ""])
+
+
+def test_claudecode_driver_places_worker_args_before_prompt() -> None:
+    driver = ClaudeCodeDriver()
+    worker = _args_worker("claudecode", ["--verbose", "--model", "opus"])
+    extra = ["--verbose", "--model", "opus"]
+
+    execute = driver.build_execute(worker, "PROMPT", "sess-1").argv
+    assert execute == ["claude", "--session-id", "sess-1", "--dangerously-skip-permissions", *extra, "-p", "--", "PROMPT"]
+
+    conclude = driver.build_conclude(worker, "PROMPT", "sess-1")
+    assert conclude == ["claude", "-r", "sess-1", "--dangerously-skip-permissions", *extra, "-p", "--", "PROMPT"]
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_codex_driver_places_worker_args_before_prompt(local: bool) -> None:
+    driver = CodexDriver(local=local)
+    worker = _args_worker("codex", ["--json"])
+    if not local:
+        worker.env.update({"CODEX_MODEL": "gpt-test", "CODEX_BASE_URL": "http://api/v1", "OPENAI_API_KEY": "secret"})
+
+    execute = driver.build_execute(worker, "PROMPT", None).argv
+    assert execute[-3:] == ["--json", "--", "PROMPT"]
+
+    conclude = driver.build_conclude(worker, "PROMPT", "sess-1")
+    assert conclude[-3:] == ["--json", "--", "PROMPT"]
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_pi_driver_places_worker_args_before_prompt(local: bool) -> None:
+    driver = PiDriver(local=local)
+    worker = _args_worker("pi", ["--thinking", "high"])
+    if not local:
+        worker.env.update(
+            {
+                "PI_MODEL": "model",
+                "PI_BASE_URL": "http://api",
+                "PI_API_KEY": "secret",
+                "PI_PROVIDER_API": "openai-completions",
+            }
+        )
+
+    execute = driver.build_execute(worker, "PROMPT", None).argv
+    assert execute[-4:] == ["--thinking", "high", "-p", "PROMPT"]
+
+    conclude = driver.build_conclude(worker, "PROMPT", "sess-1")
+    assert conclude[-4:] == ["--thinking", "high", "-p", "PROMPT"]

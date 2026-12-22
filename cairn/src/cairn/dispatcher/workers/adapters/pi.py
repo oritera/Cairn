@@ -70,7 +70,7 @@ class PiDriver(WorkerDriver):
         ]
         if session:
             argv.extend(["--session", session])
-        argv.extend(["-p", prompt])
+        argv.extend([*worker.args, "-p", prompt])
         return DriverResult(argv=self._wrap_with_models(worker, argv), session=session)
 
     def build_conclude(self, worker: WorkerConfig, prompt: str, session: str) -> list[str]:
@@ -88,6 +88,7 @@ class PiDriver(WorkerDriver):
             self._session_dir(worker),
             "--session",
             session,
+            *worker.args,
             "-p",
             prompt,
         ]
@@ -112,7 +113,7 @@ class PiDriver(WorkerDriver):
         ]
         if session:
             pi_argv.extend(["--session", session])
-        pi_argv.extend(["-p", prompt])
+        pi_argv.extend([*worker.args, "-p", prompt])
         script = 'sdir="$1"\nshift\nmkdir -p "$sdir"\nexec pi "$@"\n'
         return ["/bin/sh", "-lc", script, "--", session_dir, *pi_argv]
 
