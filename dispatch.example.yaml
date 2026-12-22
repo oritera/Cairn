@@ -60,6 +60,9 @@ workers:
     task_types: [bootstrap, reason, explore]
     max_running: 2
     priority: 0
+    # Optional extra CLI arguments, placed before the prompt on every execute and
+    # conclude call. Use them for CLI features Cairn does not model itself.
+    # args: ["--verbose"]
     env:
       ANTHROPIC_MODEL: "deepseek-v4-pro"
       ANTHROPIC_BASE_URL: "https://api.deepseek.com/anthropic"

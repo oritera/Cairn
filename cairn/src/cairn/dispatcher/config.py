@@ -182,6 +182,17 @@ class WorkerConfig(BaseModel):
     max_running: int = Field(gt=0)
     priority: int = Field(ge=0)
     env: dict[str, str] = Field(default_factory=dict)
+    # Extra CLI arguments placed before the prompt on every execute and conclude call.
+    # Empty by default, so existing configs keep exactly the same command line.
+    args: list[str] = Field(default_factory=list)
+
+    @field_validator("args")
+    @classmethod
+    def validate_args(cls, value: list[str]) -> list[str]:
+        for index, arg in enumerate(value):
+            if not arg:
+                raise ValueError(f"args[{index}] must not be empty")
+        return value
 
     @field_validator("task_types")
     @classmethod

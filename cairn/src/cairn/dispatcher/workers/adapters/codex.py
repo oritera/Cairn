@@ -41,6 +41,7 @@ class CodexDriver(RegexSessionDriver):
                     "codex",
                     "exec",
                     "--dangerously-bypass-approvals-and-sandbox",
+                    *worker.args,
                     "--",
                     prompt,
                 ]
@@ -65,6 +66,7 @@ class CodexDriver(RegexSessionDriver):
                 f'model_providers.cairn.base_url="{env["CODEX_BASE_URL"]}"',
                 "-c",
                 'model_providers.cairn.env_key="OPENAI_API_KEY"',
+                *worker.args,
                 "--",
                 prompt,
             ]
@@ -78,6 +80,7 @@ class CodexDriver(RegexSessionDriver):
                 "resume",
                 session,
                 "--dangerously-bypass-approvals-and-sandbox",
+                *worker.args,
                 "--",
                 prompt,
             ]
@@ -102,6 +105,7 @@ class CodexDriver(RegexSessionDriver):
             f'model_providers.cairn.base_url="{env["CODEX_BASE_URL"]}"',
             "-c",
             'model_providers.cairn.env_key="OPENAI_API_KEY"',
+            *worker.args,
             "--",
             prompt,
         ]
