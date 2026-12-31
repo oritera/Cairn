@@ -11,6 +11,7 @@ from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.heartbeat import HeartbeatLease
 from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.enhance import reflection, verification
 
 PROCESS_COMMUNICATE_GRACE_SECONDS = 15
 LOG_PREVIEW_LIMIT = 1200
@@ -152,6 +153,8 @@ def write_conclude_result(
     source: str,
     phase_ms: int,
     total_ms: int | None = None,
+    intent_description: str | None = None,
+    source_fact_ids: list[str] | None = None,
 ) -> str:
     return write_conclude_result_with_fact_id(
         client,
@@ -162,7 +165,58 @@ def write_conclude_result(
         source=source,
         phase_ms=phase_ms,
         total_ms=total_ms,
+        intent_description=intent_description,
+        source_fact_ids=source_fact_ids,
     ).status
+
+
+def reflect_on_conclusion(
+    client: CairnClient,
+    project_id: str,
+    worker_name: str,
+    description: str,
+    *,
+    intent_description: str | None,
+    source_fact_ids: list[str] | None,
+) -> None:
+    """Enhancement hook: score the concluded fact's evidence (verifier gate) and,
+    if the worker self-reported a dead end / false positive, write a reflection
+    lesson Hint so sibling workers do not re-walk the dead path. Best-effort:
+    any failure here must never affect the conclude outcome."""
+    try:
+        result = verification.assess(description)
+        LOG.info(
+            "fact verification project=%s worker=%s status=%s confidence=%.3f evidence=%s reproduced=%s",
+            project_id,
+            worker_name,
+            result.status.value,
+            result.confidence,
+            result.evidence_kinds,
+            result.reproduced,
+        )
+        if result.status is verification.VerificationStatus.REFUTED:
+            lesson = reflection.build_lesson(
+                intent_description=intent_description or "",
+                conclusion=description,
+                source_fact_ids=source_fact_ids or [],
+                worker=worker_name,
+            )
+            response = client.create_hint(project_id, lesson.content, lesson.creator)
+            if response.ok:
+                LOG.info(
+                    "reflection lesson written project=%s worker=%s dedupe=%s",
+                    project_id,
+                    worker_name,
+                    lesson.dedupe_key,
+                )
+            else:
+                LOG.debug(
+                    "reflection lesson write skipped project=%s status=%s",
+                    project_id,
+                    response.status_code,
+                )
+    except Exception:
+        LOG.exception("reflect_on_conclusion failed project=%s worker=%s", project_id, worker_name)
 
 
 def write_conclude_result_with_fact_id(
@@ -175,9 +229,19 @@ def write_conclude_result_with_fact_id(
     source: str,
     phase_ms: int,
     total_ms: int | None = None,
+    intent_description: str | None = None,
+    source_fact_ids: list[str] | None = None,
 ) -> ConcludeWriteResult:
     response = client.conclude(project_id, intent_id, worker_name, description)
     if response.ok:
+        reflect_on_conclusion(
+            client,
+            project_id,
+            worker_name,
+            description,
+            intent_description=intent_description,
+            source_fact_ids=source_fact_ids,
+        )
         fact_id: str | None = None
         if isinstance(response.data, dict):
             fact = response.data.get("fact")
