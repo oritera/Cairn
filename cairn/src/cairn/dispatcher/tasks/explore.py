@@ -191,6 +191,8 @@ def run_explore_task(
                 source="explore_execute",
                 phase_ms=execute_ms,
                 total_ms=int((time.perf_counter() - task_started) * 1000),
+                intent_description=intent.description,
+                source_fact_ids=intent.from_,
             )
         if did_timeout(first):
             LOG.warning(
@@ -381,6 +383,8 @@ def _try_conclude_fallback(
         description,
         source="explore_conclude",
         phase_ms=conclude_ms,
+        intent_description=intent.description,
+        source_fact_ids=intent.from_,
     )
 
 

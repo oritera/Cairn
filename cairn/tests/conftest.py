@@ -116,9 +116,14 @@ class FakeClient:
     created_intents: list[tuple[str, list[str], str, str]] = field(default_factory=list)
     released: list[tuple[str, str, str]] = field(default_factory=list)
     released_reasons: list[tuple[str, str]] = field(default_factory=list)
+    created_hints: list[tuple[str, str, str]] = field(default_factory=list)
 
     def get_project(self, _project_id: str) -> ProjectDetail:
         return self.project
+
+    def create_hint(self, project_id: str, content: str, creator: str) -> ApiResult:
+        self.created_hints.append((project_id, content, creator))
+        return ApiResult(201, {"id": "h001", "content": content, "creator": creator})
 
     def conclude(self, project_id: str, intent_id: str, worker: str, description: str) -> ApiResult:
         self.concluded.append((project_id, intent_id, worker, description))

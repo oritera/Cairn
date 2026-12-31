@@ -18,6 +18,7 @@ from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
 from cairn.dispatcher.runtime.startup_healthcheck import format_failure_summary, run_startup_healthchecks
 from cairn.dispatcher.scheduler.worker_select import choose_worker
+from cairn.enhance import reflection, scoring
 from cairn.dispatcher.workers.registry import get_driver
 from cairn.dispatcher.tasks.bootstrap import run_bootstrap_task
 from cairn.dispatcher.tasks.explore import run_explore_task
@@ -313,9 +314,9 @@ class DispatcherLoop:
                 sorted(running_intent_ids),
             )
         if unclaimed_intents:
-            newest = max(unclaimed_intents, key=lambda i: i.created_at)
+            chosen = self._choose_explore_intent(project, unclaimed_intents)
             export_yaml = self.client.export_project(summary.id)
-            return self._dispatch_explore(project, export_yaml, newest)
+            return self._dispatch_explore(project, export_yaml, chosen)
         if project.project.reason is not None:
             self._log_changed(
                 f"{skip_scope}:reason_claimed",
@@ -700,6 +701,28 @@ class DispatcherLoop:
         intent = Intent.model_validate(response.data)
         LOG.info("created bootstrap intent project=%s intent=%s", project_id, intent.id)
         return intent
+
+    def _choose_explore_intent(self, project: ProjectDetail, unclaimed: list[Intent]) -> Intent:
+        """Pick the next intent to explore with difficulty/utility/depth aware
+        frontier ranking. Lessons (reflection hints) down-weight matching
+        branches so dead paths are not re-tried. Falls back to base "newest"
+        behavior on any error so dispatch can never be broken by scoring."""
+        if len(unclaimed) == 1:
+            return unclaimed[0]
+        try:
+            utility: dict[str, float] = {}
+            for hint in project.hints:
+                for tag in reflection.lesson_tags(hint.content):
+                    # a tag that appears in a past dead end is worth less now
+                    utility[tag] = min(utility.get(tag, 0.0), -0.5)
+            chosen = scoring.best_intent(
+                project.facts, project.intents, unclaimed, utility=utility
+            )
+            if chosen is not None:
+                return chosen
+        except Exception:
+            LOG.exception("intent scoring failed project=%s; falling back to newest", project.project.id)
+        return max(unclaimed, key=lambda i: i.created_at)
 
     def _reason_trigger(self, project: ProjectDetail) -> str | None:
         open_intent_count = self._project_open_intent_count(project)
